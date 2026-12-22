@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Pre-commit sanitization scan for public repository hygiene.
+PATTERN='192\.168\.|173\.17\.|10\.[0-9]+\.|100\.[0-9]+\.|35\.[0-9]+\.|AIzaSy|ghp_|gho_|BEGIN (RSA|OPENSSH|EC) PRIVATE KEY'
+
+staged_files=$(git diff --cached --name-only --diff-filter=ACM | grep -v '^\.githooks/' || true)
+if [[ -z "$staged_files" ]]; then
+  exit 0
+fi
+
+if grep -nEi "$PATTERN" $staged_files 2>/dev/null; then
+  echo "ERROR: Potential secret or private IP found in staged files." >&2
+  exit 1
+fi
