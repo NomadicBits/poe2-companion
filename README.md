@@ -4,9 +4,13 @@
 
 ---
 
-## Why 3 Tiers?
-Grinding Gear Games currently requires manual developer application approval (`oauth@grindinggear.com`) for official OAuth 2.1 PoE2 character endpoints (`/character/poe2`), and official `/stash/` OAuth endpoints are still largely restricted to PoE1. **`poe2-companion` solves this with a 3-tier provider architecture** so agents can work **immediately with zero credentials**, and seamlessly upgrade to full OAuth once you have a `POE_CLIENT_ID`:
+## Architecture (4 Providers)
+Grinding Gear Games currently requires manual developer application approval (`oauth@grindinggear.com`) for official OAuth 2.1 PoE2 character endpoints (`/character/poe2`), and official `/stash/` OAuth endpoints are still largely restricted to PoE1. **`poe2-companion` works immediately today** and upgrades automatically when Chrome Remote Debugging or OAuth is enabled:
 
+0. **Tier 0 — Live Chrome Remote Debugging (`cdp.py`) *(Fastest, Zero-Restart!)***:
+   - Open **`chrome://inspect/#remote-debugging`** in Chrome (v144+) and check **"Allow remote debugging for this browser instance"** — no browser restart or extension required.
+   - Auto-discovers `DevToolsActivePort` (including Flatpak Chrome) or `127.0.0.1:9222`.
+   - Strictly filters to `pathofexile.com` / `pathofexile2.com` tabs, never reads cookies/tokens, stops cleanly if a Cloudflare Turnstile gate is active, and runs read-only same-origin character/stash queries directly inside your logged-in session.
 1. **Tier 1 — Official GGG OAuth 2.1 PKCE (`oauth.py`, `ggg_api.py`)**:
    - Full Authorization Code + PKCE (`S256`) loopback flow with dynamic `X-Rate-Limit-*` backoff and `0600` token persistence.
    - Pulls `/profile`, `/character/poe2`, `/character/poe2/<name>`, and `/stash/...` whenever `POE_CLIENT_ID` is configured.
@@ -61,14 +65,15 @@ Add `poe2-companion` to your Antigravity (`~/.gemini/config/mcp_config.json`), C
 ### Exposed MCP Tools
 | Tool | Purpose |
 | :--- | :--- |
-| `get_status` | Auth state, default account/league, detected `Client.txt` / `BuildPlanner`, and stored characters/stashes |
+| `get_status` | Chrome CDP availability, OAuth state, defaults, detected `Client.txt` / `BuildPlanner`, and snapshots |
+| `inspect_chrome_poe_tabs` | Inspect open `pathofexile.com` tabs, detected account name, and recent API endpoints via CDP |
 | `start_oauth_login` | Run loopback OAuth 2.1 PKCE login when `POE_CLIENT_ID` is configured |
-| `list_characters` | Merge GGG OAuth characters, `Client.txt` detected characters, and saved local snapshots |
-| `get_character` | Return full equipment, live level/deaths, gear totals, weapon pDPS, and resistance deficits to `75%` |
+| `list_characters` | Merge Chrome CDP, GGG OAuth, `Client.txt` detected characters, and saved local snapshots |
+| `get_character` | Return full equipment (CDP -> OAuth -> local), live level/deaths, weapon pDPS, and resistance deficits |
 | `import_character_items` | Parse one or more PoE2 `Ctrl+C` item blocks into a character snapshot |
 | `capture_clipboard_item` | Read Wayland/X11 clipboard (`wl-paste` / `xclip`), parse PoE2 item, and save to character or stash tab |
 | `import_pob2_build` | Decode a PoB2 share code or XML string and optionally save equipped items to a character |
-| `get_stash` | Pull OAuth stashes (when enabled), public/Merchant tabs via Trade2, and locally captured stash tabs |
+| `get_stash` | Pull stash items from Chrome CDP, OAuth (when enabled), public/Merchant Trade2 tabs, and local captures |
 | `get_client_log_summary` | Inspect recent character level-ups, deaths, zones, and trade whispers from `Client.txt` |
 | `list_build_guides` / `get_build_guide` | Inspect `.build` files in the PoE2 `BuildPlanner` folder |
 | `search_trade_upgrades` | Find `0-Gold Direct Whisper` (`onlineleague`) or `Instant Buyout` (`securable`) upgrades |
@@ -78,8 +83,14 @@ Add `poe2-companion` to your Antigravity (`~/.gemini/config/mcp_config.json`), C
 ## CLI Quickstart (`poe2-app`)
 
 ```bash
-# Check environment, paths, and saved snapshots
+# Check environment, Chrome CDP status, paths, and saved snapshots
 poe2-app status
+
+# Inspect open pathofexile.com tabs or fetch gear/stash via Chrome Remote Debugging
+poe2-app cdp status
+poe2-app cdp tabs
+poe2-app cdp char ExileHero --account "exile#1234"
+poe2-app cdp stash --account "exile#1234" --league "Conquerors of Wraeclast"
 
 # Auto-capture equipped items as you press Ctrl+C over items in PoE2
 poe2-app watch-clipboard --character ExileHero

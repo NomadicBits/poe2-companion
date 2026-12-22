@@ -11,6 +11,13 @@ from mcp.server.mcpserver import MCPServer
 
 from . import __version__
 from .build_planner import decode_pob2_code, list_build_files, parse_build_file
+from .cdp import (
+    discover_cdp_endpoint,
+    fetch_character_items_via_cdp,
+    fetch_characters_via_cdp,
+    fetch_stash_via_cdp,
+    inspect_poe_tabs_via_cdp,
+)
 from .client_log import parse_client_log
 from .config import (
     AppConfig,
@@ -55,7 +62,7 @@ def _err(message: str, **extra: Any) -> str:
 
 @mcp.tool()
 def get_status() -> str:
-    """Return poe2-companion configuration, OAuth status, detected PoE2 paths, and local snapshots."""
+    """Return poe2-companion configuration, Chrome CDP status, OAuth status, PoE2 paths, and local snapshots."""
     svc = _services()
     tokens = svc.ggg.token_store.load()
     log_path = discover_client_log(svc.config.client_log_override)
@@ -64,6 +71,7 @@ def get_status() -> str:
     return _ok(
         {
             "version": __version__,
+            "cdp": discover_cdp_endpoint(),
             "oauth": {
                 "client_id_configured": bool(svc.config.client_id),
                 "authenticated": tokens is not None,
@@ -92,6 +100,22 @@ def get_status() -> str:
 
 
 @mcp.tool()
+async def inspect_chrome_poe_tabs() -> str:
+    """Inspect open pathofexile.com Chrome tabs, detected account name, and recent PoE API URLs via CDP."""
+    cdp_info = discover_cdp_endpoint()
+    if not cdp_info.get("available"):
+        return _err(
+            "Chrome remote debugging endpoint not available.",
+            cdp=cdp_info,
+        )
+    try:
+        details = await inspect_poe_tabs_via_cdp(ws_url=str(cdp_info["ws_url"]))
+        return _ok({"cdp": cdp_info, **details})
+    except Exception as exc:
+        return _err(f"Chrome CDP inspection failed: {exc}", cdp=cdp_info)
+
+
+@mcp.tool()
 def start_oauth_login(port: int = 0) -> str:
     """Run local OAuth 2.1 PKCE login if POE_CLIENT_ID is set, otherwise explain setup & zero-auth tools."""
     svc = _services()
@@ -99,9 +123,11 @@ def start_oauth_login(port: int = 0) -> str:
         return _err(
             "POE_CLIENT_ID is not configured. GGG currently requires manual application registration via oauth@grindinggear.com.",
             how_to_register=(
-                "Set POE_CLIENT_ID and POE_CONTACT once approved by GGG, then call start_oauth_login() again."
+                "Enable Chrome Remote Debugging (chrome://inspect/#remote-debugging) for instant Tier 0 access, "
+                "or set POE_CLIENT_ID and POE_CONTACT once approved by GGG."
             ),
             zero_auth_tools=[
+                "inspect_chrome_poe_tabs",
                 "list_characters",
                 "get_character",
                 "import_character_items",
@@ -127,13 +153,33 @@ def start_oauth_login(port: int = 0) -> str:
 
 
 @mcp.tool()
-def list_characters(account_name: str = "", realm: str = "poe2") -> str:
-    """List characters from GGG OAuth (if authenticated), Client.txt telemetry, and saved local snapshots."""
+async def list_characters(account_name: str = "", realm: str = "poe2") -> str:
+    """List characters from Chrome CDP (Tier 0), GGG OAuth (Tier 1), Client.txt telemetry, and local snapshots."""
     svc = _services()
     target_account = account_name.strip() or svc.config.default_account
+
+    cdp_chars: list[dict[str, Any]] = []
+    cdp_meta: Optional[dict[str, Any]] = None
+    cdp_error: Optional[str] = None
+    cdp_info = discover_cdp_endpoint()
+    if cdp_info.get("available"):
+        try:
+            res = await fetch_characters_via_cdp(
+                account_name=target_account,
+                realm=realm,
+                ws_url=str(cdp_info["ws_url"]),
+            )
+            cdp_chars = res.get("characters", [])
+            cdp_meta = {
+                "tab_url": res.get("tab_url"),
+                "endpoint_used": res.get("endpoint_used"),
+                "attempts": res.get("attempts"),
+            }
+        except Exception as exc:
+            cdp_error = str(exc)
+
     oauth_chars: list[dict[str, Any]] = []
     oauth_error: Optional[str] = None
-
     if svc.ggg.token_store.load() is not None:
         try:
             res = svc.ggg.list_characters(realm=realm)
@@ -149,16 +195,22 @@ def list_characters(account_name: str = "", realm: str = "poe2") -> str:
     local_chars = svc.store.list_characters()
 
     legacy_diag: Optional[dict[str, Any]] = None
-    if target_account and not oauth_chars and realm == "pc":
+    if target_account and not oauth_chars and not cdp_chars and realm == "pc":
         legacy_diag = fetch_public_character_window(target_account, realm="pc")
 
     payload: dict[str, Any] = {
         "realm": realm,
         "account_name": target_account,
+        "cdp_available": bool(cdp_info.get("available")),
+        "cdp_characters": cdp_chars,
         "oauth_characters": oauth_chars,
         "client_log_characters": log_chars,
         "local_snapshots": local_chars,
     }
+    if cdp_meta:
+        payload["cdp_meta"] = cdp_meta
+    if cdp_error:
+        payload["cdp_error"] = cdp_error
     if oauth_error:
         payload["oauth_error"] = oauth_error
     if legacy_diag is not None:
@@ -167,18 +219,41 @@ def list_characters(account_name: str = "", realm: str = "poe2") -> str:
 
 
 @mcp.tool()
-def get_character(
+async def get_character(
     character_name: str,
     account_name: str = "",
     realm: str = "poe2",
     res_penalty: int = 0,
 ) -> str:
-    """Return character gear, live Client.txt level/deaths, and resistance/DPS summary."""
+    """Return character gear (Chrome CDP -> OAuth -> local snapshot), Client.txt telemetry, and stat summary."""
     svc = _services()
     target_account = account_name.strip() or svc.config.default_account
+
+    cdp_result: Optional[dict[str, Any]] = None
+    cdp_error: Optional[str] = None
+    cdp_info = discover_cdp_endpoint()
+    if cdp_info.get("available"):
+        try:
+            cdp_result = await fetch_character_items_via_cdp(
+                character_name=character_name,
+                account_name=target_account,
+                realm=realm,
+                ws_url=str(cdp_info["ws_url"]),
+            )
+            raw_meta = cdp_result.get("character") or {}
+            if cdp_result.get("equipment"):
+                svc.store.save_character_snapshot(
+                    character_name,
+                    cdp_result["equipment"],
+                    level=raw_meta.get("level"),
+                    ascendancy=str(raw_meta.get("class") or ""),
+                    league=str(raw_meta.get("league") or ""),
+                )
+        except Exception as exc:
+            cdp_error = str(exc)
+
     oauth_char: Optional[dict[str, Any]] = None
     oauth_error: Optional[str] = None
-
     if svc.ggg.token_store.load() is not None:
         try:
             oauth_char = svc.ggg.get_character(character_name, realm=realm).get("character")
@@ -197,24 +272,28 @@ def get_character(
             if not local_doc.get("ascendancy") and log_entry.get("ascendancy"):
                 local_doc["ascendancy"] = log_entry["ascendancy"]
 
-    equipment = local_doc.get("equipment", {})
+    equipment = (cdp_result or {}).get("equipment") or local_doc.get("equipment", {})
     gear_summary = summarize_character_gear(equipment, res_penalty=res_penalty)
 
     payload: dict[str, Any] = {
         "character_name": character_name,
         "account_name": target_account,
         "realm": realm,
+        "cdp_available": bool(cdp_info.get("available")),
+        "cdp_character": cdp_result,
         "oauth_character": oauth_char,
         "local_character": local_doc,
         "client_log_telemetry": log_entry,
         "gear_summary": gear_summary,
     }
+    if cdp_error:
+        payload["cdp_error"] = cdp_error
     if oauth_error:
         payload["oauth_error"] = oauth_error
-    if not oauth_char and not equipment:
+    if not cdp_result and not oauth_char and not equipment:
         payload["tip"] = (
-            "No OAuth character or local gear snapshot yet. Hover items in PoE2 and press Ctrl+C, "
-            "then use import_character_items() or capture_clipboard_item()."
+            "Enable Chrome remote debugging (chrome://inspect/#remote-debugging) with a pathofexile.com tab open, "
+            "or press Ctrl+C over items in PoE2 and use import_character_items() / capture_clipboard_item()."
         )
     return _ok(payload)
 
@@ -288,26 +367,46 @@ def import_pob2_build(code_or_xml: str, save_as_character: str = "") -> str:
     saved_path: Optional[str] = None
     if save_as_character.strip():
         equipped = decoded.get("equipped_slots", {})
-        for slot_name, item in equipped.items():
-            saved_path = svc.store.save_character_items(
-                save_as_character.strip(), [item], slot_override=slot_name
+        if equipped:
+            build_meta = decoded.get("build") or {}
+            saved_path = svc.store.save_character_snapshot(
+                save_as_character.strip(),
+                equipped,
+                level=build_meta.get("level"),
+                ascendancy=str(build_meta.get("ascendancy") or ""),
             )["path"]
 
     return _ok({"pob2": decoded, "saved_character_path": saved_path})
 
 
 @mcp.tool()
-def get_stash(
+async def get_stash(
     account_name: str = "",
     league: str = "",
     stash_id: str = "",
+    tab_index: int = 0,
     include_local: bool = True,
     limit: int = 50,
 ) -> str:
-    """Pull stash tabs from GGG OAuth (when supported), Trade2 Public/Merchant Stash Indexer, and local captures."""
+    """Pull stash tabs from Chrome CDP (Tier 0), GGG OAuth (Tier 1), Trade2 Public/Merchant Stash, and local captures."""
     svc = _services()
     target_account = account_name.strip() or svc.config.default_account
     target_league = league.strip() or svc.config.default_league
+
+    cdp_stash: Optional[dict[str, Any]] = None
+    cdp_error: Optional[str] = None
+    cdp_info = discover_cdp_endpoint()
+    if cdp_info.get("available"):
+        try:
+            cdp_stash = await fetch_stash_via_cdp(
+                target_league,
+                account_name=target_account,
+                realm="poe2",
+                tab_index=tab_index,
+                ws_url=str(cdp_info["ws_url"]),
+            )
+        except Exception as exc:
+            cdp_error = str(exc)
 
     oauth_stashes: Optional[Any] = None
     oauth_stash_note: Optional[str] = None
@@ -320,7 +419,7 @@ def get_stash(
         except GGGAPIError as exc:
             oauth_stash_note = (
                 f"OAuth stash call returned {exc}; GGG currently marks OAuth /stash/ endpoints PoE1-only "
-                "and falls back to Public/Merchant Trade2 stash scanning + local captures."
+                "and falls back to Chrome CDP, Public/Merchant Trade2 stash scanning, and local captures."
             )
 
     public_trade_stash: Optional[dict[str, Any]] = None
@@ -338,10 +437,14 @@ def get_stash(
     payload: dict[str, Any] = {
         "account_name": target_account,
         "league": target_league,
+        "cdp_available": bool(cdp_info.get("available")),
+        "cdp_stash": cdp_stash,
         "oauth_stashes": oauth_stashes,
         "public_merchant_stash": public_trade_stash,
         "local_stash_tabs": local_stashes,
     }
+    if cdp_error:
+        payload["cdp_error"] = cdp_error
     if oauth_stash_note:
         payload["oauth_stash_note"] = oauth_stash_note
     if trade_error:

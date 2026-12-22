@@ -47,6 +47,7 @@ async def test_mcp_stdio_handshake_and_tools(tmp_path):
             tool_names = {t.name for t in tools_res.tools}
             assert {
                 "get_status",
+                "inspect_chrome_poe_tabs",
                 "get_character",
                 "get_stash",
                 "import_character_items",

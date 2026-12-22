@@ -140,6 +140,30 @@ class LocalStateStore:
         _write_private_json(path, doc)
         return {"character": doc, "assigned_slots": assigned, "path": str(path)}
 
+    def save_character_snapshot(
+        self,
+        name: str,
+        equipment: dict[str, Any],
+        *,
+        level: Optional[int] = None,
+        ascendancy: str = "",
+        league: str = "",
+    ) -> dict[str, Any]:
+        """Persist a full character equipment map (e.g. from Chrome CDP) in one write."""
+        doc = self.load_character(name)
+        if equipment:
+            doc["equipment"] = equipment
+        if level is not None:
+            doc["level"] = level
+        if ascendancy:
+            doc["ascendancy"] = ascendancy
+        if league:
+            doc["league"] = league
+        doc["updated_at"] = int(time.time())
+        path = self.config.characters_dir / f"{_safe_stem(name)}.json"
+        _write_private_json(path, doc)
+        return {"character": doc, "path": str(path)}
+
     def list_stashes(self) -> list[dict[str, Any]]:
         if not self.config.stashes_dir.is_dir():
             return []

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import hashlib
 import json
 import sys
@@ -10,6 +11,12 @@ import time
 from pathlib import Path
 
 from .build_planner import list_build_files, parse_build_file
+from .cdp import (
+    discover_cdp_endpoint,
+    fetch_character_items_via_cdp,
+    fetch_stash_via_cdp,
+    inspect_poe_tabs_via_cdp,
+)
 from .client_log import parse_client_log
 from .config import discover_build_planner_dir, discover_client_log, load_config
 from .ggg_api import GGGClient
@@ -24,6 +31,7 @@ def _cmd_status(_args: argparse.Namespace) -> int:
     store = LocalStateStore(cfg)
     tokens = GGGClient(cfg).token_store.load()
     out = {
+        "cdp": discover_cdp_endpoint(),
         "client_id_configured": bool(cfg.client_id),
         "authenticated": tokens is not None,
         "default_account": cfg.default_account,
@@ -80,6 +88,57 @@ def _cmd_auth_status(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_cdp_status(_args: argparse.Namespace) -> int:
+    print(json.dumps(discover_cdp_endpoint(), indent=2))
+    return 0
+
+
+def _cmd_cdp_tabs(_args: argparse.Namespace) -> int:
+    res = asyncio.run(inspect_poe_tabs_via_cdp())
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def _cmd_cdp_char(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    account = args.account or cfg.default_account
+    res = asyncio.run(
+        fetch_character_items_via_cdp(
+            args.name,
+            account_name=account,
+            realm=args.realm,
+        )
+    )
+    summary = summarize_character_gear(res.get("equipment", {}), res_penalty=args.res_penalty)
+    if res.get("equipment"):
+        meta = res.get("character") or {}
+        LocalStateStore(cfg).save_character_snapshot(
+            args.name,
+            res["equipment"],
+            level=meta.get("level"),
+            ascendancy=str(meta.get("class") or ""),
+            league=str(meta.get("league") or ""),
+        )
+    print(json.dumps({"cdp_character": res, "gear_summary": summary}, indent=2))
+    return 0
+
+
+def _cmd_cdp_stash(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    account = args.account or cfg.default_account
+    league = args.league or cfg.default_league
+    res = asyncio.run(
+        fetch_stash_via_cdp(
+            league,
+            account_name=account,
+            realm=args.realm,
+            tab_index=args.tab_index,
+        )
+    )
+    print(json.dumps(res, indent=2))
+    return 0
+
+
 def _cmd_watch_clipboard(args: argparse.Namespace) -> int:
     cfg = load_config()
     store = LocalStateStore(cfg)
@@ -124,7 +183,6 @@ def _cmd_char_show(args: argparse.Namespace) -> int:
     if log_path:
         chars = parse_client_log(log_path, character_name=args.name).get("characters", [])
         if chars:
-            doc.setdefault("level", chars[0].get("level"))
             doc["level"] = chars[0].get("level") or doc.get("level")
             doc["ascendancy"] = chars[0].get("ascendancy") or doc.get("ascendancy")
     summary = summarize_character_gear(doc.get("equipment", {}), res_penalty=args.res_penalty)
@@ -188,7 +246,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="poe2-app", description="Path of Exile 2 Companion CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_status = sub.add_parser("status", help="Show config, OAuth state, paths, and saved snapshots")
+    p_status = sub.add_parser("status", help="Show config, CDP, OAuth state, paths, and saved snapshots")
     p_status.set_defaults(func=_cmd_status)
 
     p_auth = sub.add_parser("auth", help="Manage official GGG OAuth 2.1 tokens")
@@ -198,6 +256,25 @@ def main() -> None:
     p_login.set_defaults(func=_cmd_auth_login)
     p_astatus = auth_sub.add_parser("status", help="Inspect stored OAuth token status")
     p_astatus.set_defaults(func=_cmd_auth_status)
+
+    p_cdp = sub.add_parser("cdp", help="Attach to live Chrome remote debugging for pathofexile.com")
+    cdp_sub = p_cdp.add_subparsers(dest="cdp_cmd", required=True)
+    p_cdp_status = cdp_sub.add_parser("status", help="Discover active Chrome DevTools debugging endpoint")
+    p_cdp_status.set_defaults(func=_cmd_cdp_status)
+    p_cdp_tabs = cdp_sub.add_parser("tabs", help="Inspect open pathofexile.com tabs via Chrome CDP")
+    p_cdp_tabs.set_defaults(func=_cmd_cdp_tabs)
+    p_cdp_char = cdp_sub.add_parser("char", help="Fetch character equipment via Chrome CDP")
+    p_cdp_char.add_argument("name", help="Character name")
+    p_cdp_char.add_argument("--account", default="", help="Account#Tag override")
+    p_cdp_char.add_argument("--realm", default="poe2")
+    p_cdp_char.add_argument("--res-penalty", type=int, default=0)
+    p_cdp_char.set_defaults(func=_cmd_cdp_char)
+    p_cdp_stash = cdp_sub.add_parser("stash", help="Fetch stash tab items via Chrome CDP")
+    p_cdp_stash.add_argument("--account", default="", help="Account#Tag override")
+    p_cdp_stash.add_argument("--league", default="", help="League name")
+    p_cdp_stash.add_argument("--realm", default="poe2")
+    p_cdp_stash.add_argument("--tab-index", type=int, default=0)
+    p_cdp_stash.set_defaults(func=_cmd_cdp_stash)
 
     p_watch = sub.add_parser("watch-clipboard", help="Auto-capture PoE2 Ctrl+C items from clipboard")
     p_watch.add_argument("--character", required=True, help="Character name to update")
