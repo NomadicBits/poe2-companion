@@ -30,6 +30,8 @@ Level: 45
 @pytest.mark.asyncio
 async def test_mcp_stdio_handshake_and_tools(tmp_path):
     env = dict(os.environ)
+    env["HOME"] = str(tmp_path)
+    env["POE2_CDP_DISABLE"] = "1"
     env["POE2_STATE_DIR"] = str(tmp_path)
     env["POE2_DEFAULT_ACCOUNT"] = "exile#1234"
     env["POE2_DEFAULT_LEAGUE"] = "Standard"

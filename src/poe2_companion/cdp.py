@@ -11,6 +11,7 @@ Security & compliance boundaries:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -21,6 +22,7 @@ from typing import Any, Optional
 
 import httpx
 import websockets.asyncio.client
+from websockets.protocol import State as WSState
 
 from .item_parser import compute_mod_contributions, infer_slot
 
@@ -86,7 +88,12 @@ def is_allowed_poe_url(url: str) -> bool:
     if parsed.scheme not in ("http", "https"):
         return False
     host = (parsed.hostname or "").lower()
-    return host in ALLOWED_POE_HOSTS
+    return (
+        host == "pathofexile.com"
+        or host.endswith(".pathofexile.com")
+        or host == "pathofexile2.com"
+        or host.endswith(".pathofexile2.com")
+    )
 
 
 def _can_connect_tcp(host: str, port: int, timeout: float = 0.5) -> bool:
@@ -118,6 +125,9 @@ def _candidate_port_files() -> list[Path]:
 
 def discover_cdp_endpoint(override_ws: str = "", override_http: str = "") -> dict[str, Any]:
     """Discover an active Chrome Remote Debugging WebSocket URL if enabled."""
+    if os.environ.get("POE2_CDP_DISABLE", "").strip().lower() in ("1", "true", "yes"):
+        return {"available": False, "disabled": True}
+
     ws_override = override_ws.strip() or os.environ.get("POE2_CDP_WS_URL", "").strip()
     if ws_override:
         return {"available": True, "mode": "ws_override", "ws_url": ws_override}
@@ -290,24 +300,46 @@ def normalize_character_window_item(raw_item: dict[str, Any]) -> tuple[str, dict
 class CDPClient:
     """Async WebSocket client multiplexing Chrome DevTools Protocol JSON-RPC calls."""
 
-    def __init__(self, ws_url: str, open_timeout: float = 20.0) -> None:
+    def __init__(self, ws_url: str, open_timeout: float = 90.0) -> None:
         self.ws_url = ws_url
         self.open_timeout = open_timeout
         self._ws: Any = None
         self._next_id = 1
+        self._lock = asyncio.Lock()
+
+    def is_open(self) -> bool:
+        return self._ws is not None and getattr(self._ws, "state", None) is WSState.OPEN
+
+    async def connect(self) -> None:
+        """Open the WebSocket connection if not already open."""
+        if self.is_open():
+            return
+        try:
+            self._ws = await websockets.asyncio.client.connect(
+                self.ws_url,
+                max_size=16 * 1024 * 1024,
+                open_timeout=self.open_timeout,
+            )
+        except TimeoutError as exc:
+            raise CDPError(
+                "Timed out waiting for Chrome remote debugging approval. "
+                "Click 'Allow' on Chrome's 'Allow remote debugging?' prompt."
+            ) from exc
+
+    async def close(self) -> None:
+        if self._ws is not None:
+            try:
+                await self._ws.close()
+            except Exception:
+                pass
+            self._ws = None
 
     async def __aenter__(self) -> "CDPClient":
-        self._ws = await websockets.asyncio.client.connect(
-            self.ws_url,
-            max_size=16 * 1024 * 1024,
-            open_timeout=self.open_timeout,
-        )
+        await self.connect()
         return self
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if self._ws is not None:
-            await self._ws.close()
-            self._ws = None
+        await self.close()
 
     async def call(
         self,
@@ -317,26 +349,27 @@ class CDPClient:
         session_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """Send a CDP command and wait for the matching JSON-RPC reply."""
-        if self._ws is None:
-            raise CDPError("CDPClient is not connected.")
-        req_id = self._next_id
-        self._next_id += 1
-        frame: dict[str, Any] = {"id": req_id, "method": method}
-        if params:
-            frame["params"] = params
-        if session_id:
-            frame["sessionId"] = session_id
+        async with self._lock:
+            if not self.is_open():
+                raise CDPError("CDPClient is not connected.")
+            req_id = self._next_id
+            self._next_id += 1
+            frame: dict[str, Any] = {"id": req_id, "method": method}
+            if params:
+                frame["params"] = params
+            if session_id:
+                frame["sessionId"] = session_id
 
-        await self._ws.send(json.dumps(frame))
-        while True:
-            raw = await self._ws.recv()
-            msg = json.loads(raw)
-            if msg.get("id") != req_id:
-                continue
-            if "error" in msg:
-                err = msg["error"]
-                raise CDPError(f"CDP {method} error {err.get('code')}: {err.get('message')}")
-            return msg.get("result", {})
+            await self._ws.send(json.dumps(frame))
+            while True:
+                raw = await self._ws.recv()
+                msg = json.loads(raw)
+                if msg.get("id") != req_id:
+                    continue
+                if "error" in msg:
+                    err = msg["error"]
+                    raise CDPError(f"CDP {method} error {err.get('code')}: {err.get('message')}")
+                return msg.get("result", {})
 
     async def list_poe_targets(self) -> list[dict[str, Any]]:
         """List open Chrome page targets strictly filtered to allowed PoE hosts."""
@@ -490,91 +523,206 @@ def _resolve_ws_url(ws_url: str = "") -> str:
     return str(info["ws_url"])
 
 
-async def inspect_poe_tabs_via_cdp(ws_url: str = "") -> dict[str, Any]:
+_SHARED_CLIENTS: dict[tuple[str, int], CDPClient] = {}
+
+
+async def get_shared_cdp_client(ws_url: str, open_timeout: float = 90.0) -> CDPClient:
+    """Return a live shared CDPClient for `(ws_url, running_loop)` to avoid repeated prompts."""
+    loop_id = id(asyncio.get_running_loop())
+    key = (ws_url, loop_id)
+    client = _SHARED_CLIENTS.get(key)
+    if client is None or not client.is_open():
+        if client is not None:
+            await client.close()
+        client = CDPClient(ws_url, open_timeout=open_timeout)
+        await client.connect()
+        _SHARED_CLIENTS[key] = client
+    return client
+
+
+async def _run_with_client(
+    ws_url: str,
+    coro_fn: Any,
+    *,
+    open_timeout: float = 90.0,
+    reuse_connection: bool = False,
+) -> Any:
+    if reuse_connection:
+        client = await get_shared_cdp_client(ws_url, open_timeout=open_timeout)
+        try:
+            return await coro_fn(client)
+        except CDPError:
+            raise
+        except Exception:
+            await client.close()
+            raise
+    async with CDPClient(ws_url, open_timeout=open_timeout) as client:
+        return await coro_fn(client)
+
+
+async def _inspect_tab_on_client(client: CDPClient) -> dict[str, Any]:
+    targets = await client.list_poe_targets()
+    if not targets:
+        return {"targets": [], "attached_tab": None, "account_detected": None}
+    session_id, chosen = await client.attach_poe_tab()
+    dom_info = await client.eval_json(
+        session_id,
+        """(() => {
+            const prof = document.querySelector('a[href*="/account/view-profile/"]');
+            const profileHref = prof ? prof.getAttribute('href') : null;
+            const resUrls = performance.getEntriesByType('resource')
+                .map(e => e.name)
+                .filter(u => u.includes('/api/') || u.includes('character-window'));
+            const domChars = [...document.querySelectorAll('.character, [data-character], .characterName')]
+                .map(el => (el.textContent || '').trim())
+                .filter(Boolean)
+                .slice(0, 15);
+            const domItems = [...document.querySelectorAll('.itemName, .itemPopupContainer, .itemBox')]
+                .map(el => (el.textContent || '').trim())
+                .filter(Boolean)
+                .slice(0, 20);
+            return {
+                title: document.title,
+                href: location.href,
+                profileHref: profileHref,
+                observedApiUrls: [...new Set(resUrls)].slice(-25),
+                domChars: domChars,
+                domItemsPreview: domItems
+            };
+        })()""",
+    )
+    account = None
+    if isinstance(dom_info, dict) and dom_info.get("profileHref"):
+        tail = str(dom_info["profileHref"]).rstrip("/").split("/")[-1]
+        account = urllib.parse.unquote(tail)
+    return {
+        "targets": targets,
+        "attached_tab": chosen,
+        "account_detected": account,
+        "dom": dom_info,
+    }
+
+
+async def inspect_poe_tabs_via_cdp(
+    ws_url: str = "",
+    *,
+    open_timeout: float = 90.0,
+    reuse_connection: bool = False,
+) -> dict[str, Any]:
     """Inspect open Path of Exile Chrome tabs, detected profile name, and observed API calls."""
     resolved = _resolve_ws_url(ws_url)
-    async with CDPClient(resolved) as client:
-        targets = await client.list_poe_targets()
-        if not targets:
-            return {"targets": [], "attached_tab": None, "account_detected": None}
-        session_id, chosen = await client.attach_poe_tab()
-        dom_info = await client.eval_json(
-            session_id,
-            """(() => {
-                const prof = document.querySelector('a[href*="/account/view-profile/"]');
-                const profileHref = prof ? prof.getAttribute('href') : null;
-                const resUrls = performance.getEntriesByType('resource')
-                    .map(e => e.name)
-                    .filter(u => u.includes('/api/') || u.includes('character-window'));
-                return {
-                    title: document.title,
-                    href: location.href,
-                    profileHref: profileHref,
-                    observedApiUrls: [...new Set(resUrls)].slice(-25)
-                };
-            })()""",
-        )
-        account = None
-        if isinstance(dom_info, dict) and dom_info.get("profileHref"):
-            tail = str(dom_info["profileHref"]).rstrip("/").split("/")[-1]
-            account = urllib.parse.unquote(tail)
-        return {
-            "targets": targets,
-            "attached_tab": chosen,
-            "account_detected": account,
-            "dom": dom_info,
-        }
+    return await _run_with_client(
+        resolved,
+        _inspect_tab_on_client,
+        open_timeout=open_timeout,
+        reuse_connection=reuse_connection,
+    )
 
 
-async def fetch_characters_via_cdp(
+async def _ensure_www_session(
+    client: CDPClient,
+    session_id: str,
+    chosen: dict[str, Any],
+) -> tuple[str, dict[str, Any]]:
+    """Ensure session is attached to www.pathofexile.com for /character-window/ same-origin fetches."""
+    if "://www.pathofexile.com/" in chosen.get("url", "").lower():
+        return session_id, chosen
+    return await client.attach_poe_tab(prefer_substr="://www.pathofexile.com/", create_if_missing=True)
+
+
+async def _fetch_characters_on_client(
+    client: CDPClient,
+    *,
     account_name: str = "",
     realm: str = "poe2",
-    ws_url: str = "",
 ) -> dict[str, Any]:
-    """Fetch character list via Chrome's active pathofexile.com session."""
-    resolved = _resolve_ws_url(ws_url)
-    async with CDPClient(resolved) as client:
-        session_id, chosen = await client.attach_poe_tab(create_if_missing=True)
-        attempts: list[dict[str, Any]] = []
+    session_id, chosen = await client.attach_poe_tab(
+        prefer_substr="://www.pathofexile.com/",
+        create_if_missing=True,
+    )
+    attempts: list[dict[str, Any]] = []
 
+    async def _try_origin(sess: str, tab: dict[str, Any]) -> Optional[dict[str, Any]]:
         form = {"realm": realm}
         if account_name:
             form["accountName"] = account_name
-
         qs_with_acct = {"realm": realm}
         if account_name:
             qs_with_acct["accountName"] = account_name
-
         candidates = [
             ("POST", "/character-window/get-characters", form),
             ("GET", f"/character-window/get-characters?{urllib.parse.urlencode(qs_with_acct)}", None),
             ("GET", f"/character-window/get-characters?{urllib.parse.urlencode({'realm': realm})}", None),
         ]
         for method, path, body in candidates:
-            res = await _fetch_same_origin(client, session_id, path, method=method, form_data=body)
-            attempts.append({"method": method, "path": path, "status": res["status"]})
+            res = await _fetch_same_origin(client, sess, path, method=method, form_data=body)
+            attempts.append(
+                {
+                    "origin": tab.get("url"),
+                    "method": method,
+                    "path": path,
+                    "status": res["status"],
+                    "content_type": res["content_type"],
+                }
+            )
             payload = res["json"]
             if res["status"] == 200 and isinstance(payload, list):
                 return {
                     "source": "cdp",
-                    "tab_url": chosen["url"],
+                    "tab_url": tab["url"],
                     "endpoint_used": f"{method} {path}",
                     "characters": payload,
                 }
             if res["status"] == 200 and isinstance(payload, dict) and isinstance(payload.get("characters"), list):
                 return {
                     "source": "cdp",
-                    "tab_url": chosen["url"],
+                    "tab_url": tab["url"],
                     "endpoint_used": f"{method} {path}",
                     "characters": payload["characters"],
                 }
+        return None
 
-        return {
-            "source": "cdp",
-            "tab_url": chosen["url"],
-            "characters": [],
-            "attempts": attempts,
-        }
+    found = await _try_origin(session_id, chosen)
+    if found is None and "://www.pathofexile.com/" not in chosen.get("url", "").lower():
+        created = await client.call(
+            "Target.createTarget",
+            {"url": "https://www.pathofexile.com/my-account"},
+        )
+        tid = created.get("targetId")
+        if tid:
+            www_res = await client.call("Target.attachToTarget", {"targetId": tid, "flatten": True})
+            www_sess = www_res.get("sessionId")
+            if www_sess:
+                found = await _try_origin(
+                    www_sess,
+                    {"targetId": tid, "url": "https://www.pathofexile.com/my-account"},
+                )
+    if found is not None:
+        return found
+    return {
+        "source": "cdp",
+        "tab_url": chosen["url"],
+        "characters": [],
+        "attempts": attempts,
+    }
+
+
+async def fetch_characters_via_cdp(
+    account_name: str = "",
+    realm: str = "poe2",
+    ws_url: str = "",
+    *,
+    open_timeout: float = 90.0,
+    reuse_connection: bool = False,
+) -> dict[str, Any]:
+    """Fetch character list via Chrome's active pathofexile.com session."""
+    resolved = _resolve_ws_url(ws_url)
+    return await _run_with_client(
+        resolved,
+        lambda client: _fetch_characters_on_client(client, account_name=account_name, realm=realm),
+        open_timeout=open_timeout,
+        reuse_connection=reuse_connection,
+    )
 
 
 def _assign_normalized_items(raw_items: list[dict[str, Any]]) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
@@ -596,46 +744,117 @@ def _assign_normalized_items(raw_items: list[dict[str, Any]]) -> tuple[dict[str,
     return equipment, inventory
 
 
+async def _fetch_character_items_on_client(
+    client: CDPClient,
+    character_name: str,
+    *,
+    account_name: str = "",
+    realm: str = "poe2",
+) -> dict[str, Any]:
+    session_id, chosen = await client.attach_poe_tab(
+        prefer_substr="://www.pathofexile.com/",
+        create_if_missing=True,
+    )
+    attempts: list[dict[str, Any]] = []
+    form_base = {"character": character_name, "realm": realm}
+    candidates: list[tuple[str, str, Optional[dict[str, str]]]] = [
+        ("POST", "/character-window/get-items", {**form_base, **({"accountName": account_name} if account_name else {})}),
+        ("POST", "/character-window/get-items", form_base),
+        ("GET", f"/character-window/get-items?{urllib.parse.urlencode({**form_base, **({'accountName': account_name} if account_name else {})})}", None),
+        ("GET", f"/character-window/get-items?{urllib.parse.urlencode(form_base)}", None),
+    ]
+
+    for method, path, body in candidates:
+        res = await _fetch_same_origin(client, session_id, path, method=method, form_data=body)
+        attempts.append({"method": method, "path": path, "status": res["status"]})
+        payload = res["json"]
+        if res["status"] == 200 and isinstance(payload, dict) and "items" in payload:
+            equipment, inventory = _assign_normalized_items(payload.get("items") or [])
+            return {
+                "source": "cdp",
+                "tab_url": chosen["url"],
+                "endpoint_used": f"{method} {path}",
+                "character": payload.get("character") or {"name": character_name},
+                "equipment": equipment,
+                "inventory_items": inventory,
+                "inventory_count": len(inventory),
+            }
+
+    raise CDPError(
+        f"Could not fetch items for '{character_name}' via Chrome tab ({chosen['url']}). "
+        f"Attempts: {attempts}"
+    )
+
+
 async def fetch_character_items_via_cdp(
     character_name: str,
     account_name: str = "",
     realm: str = "poe2",
     ws_url: str = "",
+    *,
+    open_timeout: float = 90.0,
+    reuse_connection: bool = False,
 ) -> dict[str, Any]:
     """Fetch equipped items and inventory for `character_name` inside Chrome's pathofexile.com session."""
     resolved = _resolve_ws_url(ws_url)
-    async with CDPClient(resolved) as client:
-        session_id, chosen = await client.attach_poe_tab(create_if_missing=True)
-        attempts: list[dict[str, Any]] = []
+    return await _run_with_client(
+        resolved,
+        lambda client: _fetch_character_items_on_client(
+            client, character_name, account_name=account_name, realm=realm
+        ),
+        open_timeout=open_timeout,
+        reuse_connection=reuse_connection,
+    )
 
-        form_base = {"character": character_name, "realm": realm}
-        candidates: list[tuple[str, str, Optional[dict[str, str]]]] = [
-            ("POST", "/character-window/get-items", {**form_base, **({"accountName": account_name} if account_name else {})}),
-            ("POST", "/character-window/get-items", form_base),
-            ("GET", f"/character-window/get-items?{urllib.parse.urlencode({**form_base, **({'accountName': account_name} if account_name else {})})}", None),
-            ("GET", f"/character-window/get-items?{urllib.parse.urlencode(form_base)}", None),
-        ]
 
-        for method, path, body in candidates:
-            res = await _fetch_same_origin(client, session_id, path, method=method, form_data=body)
-            attempts.append({"method": method, "path": path, "status": res["status"]})
-            payload = res["json"]
-            if res["status"] == 200 and isinstance(payload, dict) and "items" in payload:
-                equipment, inventory = _assign_normalized_items(payload.get("items") or [])
-                return {
-                    "source": "cdp",
-                    "tab_url": chosen["url"],
-                    "endpoint_used": f"{method} {path}",
-                    "character": payload.get("character") or {"name": character_name},
-                    "equipment": equipment,
-                    "inventory_items": inventory,
-                    "inventory_count": len(inventory),
-                }
+async def _fetch_stash_on_client(
+    client: CDPClient,
+    league: str,
+    *,
+    account_name: str = "",
+    realm: str = "poe2",
+    tab_index: int = 0,
+) -> dict[str, Any]:
+    session_id, chosen = await client.attach_poe_tab(
+        prefer_substr="://www.pathofexile.com/",
+        create_if_missing=True,
+    )
+    attempts: list[dict[str, Any]] = []
+    params_with_acct: dict[str, Any] = {
+        "realm": realm,
+        "league": league,
+        "tabs": 1,
+        "tabIndex": tab_index,
+    }
+    if account_name:
+        params_with_acct["accountName"] = account_name
 
-        raise CDPError(
-            f"Could not fetch items for '{character_name}' via Chrome tab ({chosen['url']}). "
-            f"Attempts: {attempts}"
-        )
+    candidates = [
+        f"/character-window/get-stash-items?{urllib.parse.urlencode(params_with_acct)}",
+        f"/character-window/get-stash-items?{urllib.parse.urlencode({'realm': realm, 'league': league, 'tabs': 1, 'tabIndex': tab_index})}",
+    ]
+    for path in candidates:
+        res = await _fetch_same_origin(client, session_id, path, method="GET")
+        attempts.append({"method": "GET", "path": path, "status": res["status"]})
+        payload = res["json"]
+        if res["status"] == 200 and isinstance(payload, dict) and (
+            "items" in payload or "tabs" in payload
+        ):
+            norm_items = [normalize_character_window_item(it)[1] for it in (payload.get("items") or [])]
+            return {
+                "source": "cdp",
+                "tab_url": chosen["url"],
+                "endpoint_used": f"GET {path}",
+                "tab_index": tab_index,
+                "num_tabs": payload.get("numTabs"),
+                "tabs": payload.get("tabs") or [],
+                "items": norm_items,
+            }
+
+    raise CDPError(
+        f"Could not fetch stash tab {tab_index} ({league}) via Chrome tab ({chosen['url']}). "
+        f"Attempts: {attempts}"
+    )
 
 
 async def fetch_stash_via_cdp(
@@ -644,45 +863,96 @@ async def fetch_stash_via_cdp(
     realm: str = "poe2",
     tab_index: int = 0,
     ws_url: str = "",
+    *,
+    open_timeout: float = 90.0,
+    reuse_connection: bool = False,
 ) -> dict[str, Any]:
     """Fetch stash tab metadata and items via Chrome's active pathofexile.com session."""
     resolved = _resolve_ws_url(ws_url)
-    async with CDPClient(resolved) as client:
-        session_id, chosen = await client.attach_poe_tab(create_if_missing=True)
-        attempts: list[dict[str, Any]] = []
+    return await _run_with_client(
+        resolved,
+        lambda client: _fetch_stash_on_client(
+            client, league, account_name=account_name, realm=realm, tab_index=tab_index
+        ),
+        open_timeout=open_timeout,
+        reuse_connection=reuse_connection,
+    )
 
-        params_with_acct: dict[str, Any] = {
+
+async def sync_all_via_cdp(
+    character_name: str = "",
+    account_name: str = "",
+    league: str = "",
+    realm: str = "poe2",
+    tab_index: int = 0,
+    ws_url: str = "",
+    open_timeout: float = 90.0,
+    reuse_connection: bool = False,
+) -> dict[str, Any]:
+    """Run tab inspection, character list, character items, and stash fetch over ONE CDP connection."""
+    resolved = _resolve_ws_url(ws_url)
+
+    async def _run_sync(client: CDPClient) -> dict[str, Any]:
+        tabs_info = await _inspect_tab_on_client(client)
+        effective_account = account_name.strip() or str(tabs_info.get("account_detected") or "")
+
+        chars_info: dict[str, Any] = {}
+        try:
+            chars_info = await _fetch_characters_on_client(
+                client, account_name=effective_account, realm=realm
+            )
+            if not chars_info.get("characters") and realm == "poe2":
+                pc_diag = await _fetch_characters_on_client(
+                    client, account_name=effective_account, realm="pc"
+                )
+                chars_info["pc_diagnostic_count"] = len(pc_diag.get("characters") or [])
+        except Exception as exc:
+            chars_info = {"error": str(exc)}
+
+        char_items: Optional[dict[str, Any]] = None
+        char_error: Optional[str] = None
+        if character_name.strip():
+            try:
+                char_items = await _fetch_character_items_on_client(
+                    client,
+                    character_name.strip(),
+                    account_name=effective_account,
+                    realm=realm,
+                )
+            except Exception as exc:
+                char_error = str(exc)
+
+        stash_info: Optional[dict[str, Any]] = None
+        stash_error: Optional[str] = None
+        if league.strip():
+            try:
+                stash_info = await _fetch_stash_on_client(
+                    client,
+                    league.strip(),
+                    account_name=effective_account,
+                    realm=realm,
+                    tab_index=tab_index,
+                )
+            except Exception as exc:
+                stash_error = str(exc)
+
+        out: dict[str, Any] = {
+            "account": effective_account,
             "realm": realm,
-            "league": league,
-            "tabs": 1,
-            "tabIndex": tab_index,
+            "tabs": tabs_info,
+            "characters": chars_info,
+            "character_items": char_items,
+            "stash": stash_info,
         }
-        if account_name:
-            params_with_acct["accountName"] = account_name
+        if char_error:
+            out["character_error"] = char_error
+        if stash_error:
+            out["stash_error"] = stash_error
+        return out
 
-        candidates = [
-            f"/character-window/get-stash-items?{urllib.parse.urlencode(params_with_acct)}",
-            f"/character-window/get-stash-items?{urllib.parse.urlencode({'realm': realm, 'league': league, 'tabs': 1, 'tabIndex': tab_index})}",
-        ]
-        for path in candidates:
-            res = await _fetch_same_origin(client, session_id, path, method="GET")
-            attempts.append({"method": "GET", "path": path, "status": res["status"]})
-            payload = res["json"]
-            if res["status"] == 200 and isinstance(payload, dict) and (
-                "items" in payload or "tabs" in payload
-            ):
-                norm_items = [normalize_character_window_item(it)[1] for it in (payload.get("items") or [])]
-                return {
-                    "source": "cdp",
-                    "tab_url": chosen["url"],
-                    "endpoint_used": f"GET {path}",
-                    "tab_index": tab_index,
-                    "num_tabs": payload.get("numTabs"),
-                    "tabs": payload.get("tabs") or [],
-                    "items": norm_items,
-                }
-
-        raise CDPError(
-            f"Could not fetch stash tab {tab_index} ({league}) via Chrome tab ({chosen['url']}). "
-            f"Attempts: {attempts}"
-        )
+    return await _run_with_client(
+        resolved,
+        _run_sync,
+        open_timeout=open_timeout,
+        reuse_connection=reuse_connection,
+    )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import xml.etree.ElementTree as ET
 import zlib
 from collections import Counter
@@ -11,6 +12,64 @@ from pathlib import Path
 from typing import Any
 
 from .item_parser import parse_item_text
+
+_MAXROLL_TAG_RE = re.compile(r"</?(?:rgb\([^)]*\)|b|i|s|m)\{?|\}+")
+
+
+def _strip_maxroll_markup(text: str) -> str:
+    return _MAXROLL_TAG_RE.sub("", text).strip()
+
+
+def _parse_loadout(ld: dict[str, Any], fallback_name: str = "") -> dict[str, Any]:
+    passives = ld.get("passives") or []
+    ws_counts = Counter(p.get("weapon_set", "main") for p in passives if isinstance(p, dict))
+
+    skills_out: list[dict[str, Any]] = []
+    for sk in ld.get("skills") or []:
+        if not isinstance(sk, dict):
+            continue
+        raw_supports = sk.get("supports") or sk.get("support_skills") or []
+        supports = [sup.get("id") for sup in raw_supports if isinstance(sup, dict)]
+        skills_out.append(
+            {
+                "id": sk.get("id"),
+                "weapon_set": sk.get("weapon_set"),
+                "level_interval": sk.get("level_interval"),
+                "supports": supports,
+            }
+        )
+
+    items_out: list[dict[str, Any]] = []
+    raw_items = ld.get("items") or ld.get("inventory_slots") or []
+    for it in raw_items:
+        if not isinstance(it, dict):
+            continue
+        item_name = it.get("unique_name") or it.get("name")
+        add_text = it.get("additional_text") or ""
+        first_line = ""
+        if add_text:
+            first_line = _strip_maxroll_markup(add_text.splitlines()[0])
+            if not item_name:
+                item_name = first_line
+        items_out.append(
+            {
+                "slot": it.get("slot") or it.get("inventory_id"),
+                "name": item_name,
+                "base_type": it.get("base_type") or it.get("type") or (first_line if it.get("unique_name") else None),
+                "rarity": "Unique" if it.get("unique_name") else it.get("rarity"),
+                "level_interval": it.get("level_interval"),
+                "mods": it.get("mods") or it.get("explicit_mods") or [],
+            }
+        )
+
+    return {
+        "name": ld.get("name") or fallback_name,
+        "ascendancy": ld.get("ascendancy"),
+        "passive_count": len(passives),
+        "passive_weapon_sets": dict(ws_counts),
+        "skills": skills_out,
+        "items": items_out,
+    }
 
 
 def list_build_files(planner_dir: Path) -> list[dict[str, Any]]:
@@ -32,60 +91,25 @@ def list_build_files(planner_dir: Path) -> list[dict[str, Any]]:
 
 
 def parse_build_file(path: Path) -> dict[str, Any]:
-    """Parse an in-game PoE2 `.build` JSON guide into a concise agent summary."""
+    """Parse a PoB2 or Maxroll `.build` JSON guide into a concise agent summary."""
     raw = json.loads(path.read_text(encoding="utf-8"))
+    title = raw.get("title") or raw.get("name") or path.stem
     loadouts = raw.get("loadouts") or []
-    parsed_loadouts: list[dict[str, Any]] = []
+    if loadouts:
+        parsed_loadouts = [_parse_loadout(ld) for ld in loadouts if isinstance(ld, dict)]
+    elif any(k in raw for k in ("passives", "skills", "inventory_slots")):
+        parsed_loadouts = [_parse_loadout(raw, fallback_name=str(title))]
+    else:
+        parsed_loadouts = []
 
-    for ld in loadouts:
-        passives = ld.get("passives") or []
-        ws_counts = Counter(p.get("weapon_set", "main") for p in passives if isinstance(p, dict))
-
-        skills_out: list[dict[str, Any]] = []
-        for sk in ld.get("skills") or []:
-            if not isinstance(sk, dict):
-                continue
-            supports = [sup.get("id") for sup in (sk.get("supports") or []) if isinstance(sup, dict)]
-            skills_out.append(
-                {
-                    "id": sk.get("id"),
-                    "weapon_set": sk.get("weapon_set"),
-                    "supports": supports,
-                }
-            )
-
-        items_out: list[dict[str, Any]] = []
-        for it in ld.get("items") or []:
-            if not isinstance(it, dict):
-                continue
-            items_out.append(
-                {
-                    "slot": it.get("slot") or it.get("inventory_id"),
-                    "name": it.get("name"),
-                    "base_type": it.get("base_type") or it.get("type"),
-                    "rarity": it.get("rarity"),
-                    "mods": it.get("mods") or it.get("explicit_mods") or [],
-                }
-            )
-
-        parsed_loadouts.append(
-            {
-                "name": ld.get("name", ""),
-                "ascendancy": ld.get("ascendancy"),
-                "passive_count": len(passives),
-                "passive_weapon_sets": dict(ws_counts),
-                "skills": skills_out,
-                "items": items_out,
-            }
-        )
-
+    raw_notes = raw.get("notes") or raw.get("description") or ""
     return {
         "filename": path.name,
         "path": str(path),
-        "title": raw.get("title", path.stem),
+        "title": title,
         "author": raw.get("author", ""),
-        "source": raw.get("source", ""),
-        "notes": raw.get("notes", ""),
+        "source": raw.get("source") or raw.get("link") or "",
+        "notes": _strip_maxroll_markup(str(raw_notes)) if raw.get("description") and not raw.get("notes") else raw_notes,
         "loadouts": parsed_loadouts,
     }
 

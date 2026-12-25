@@ -109,7 +109,10 @@ async def inspect_chrome_poe_tabs() -> str:
             cdp=cdp_info,
         )
     try:
-        details = await inspect_poe_tabs_via_cdp(ws_url=str(cdp_info["ws_url"]))
+        details = await inspect_poe_tabs_via_cdp(
+            ws_url=str(cdp_info["ws_url"]),
+            reuse_connection=True,
+        )
         return _ok({"cdp": cdp_info, **details})
     except Exception as exc:
         return _err(f"Chrome CDP inspection failed: {exc}", cdp=cdp_info)
@@ -168,6 +171,7 @@ async def list_characters(account_name: str = "", realm: str = "poe2") -> str:
                 account_name=target_account,
                 realm=realm,
                 ws_url=str(cdp_info["ws_url"]),
+                reuse_connection=True,
             )
             cdp_chars = res.get("characters", [])
             cdp_meta = {
@@ -239,6 +243,7 @@ async def get_character(
                 account_name=target_account,
                 realm=realm,
                 ws_url=str(cdp_info["ws_url"]),
+                reuse_connection=True,
             )
             raw_meta = cdp_result.get("character") or {}
             if cdp_result.get("equipment"):
@@ -404,6 +409,7 @@ async def get_stash(
                 realm="poe2",
                 tab_index=tab_index,
                 ws_url=str(cdp_info["ws_url"]),
+                reuse_connection=True,
             )
         except Exception as exc:
             cdp_error = str(exc)

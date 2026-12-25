@@ -16,6 +16,7 @@ from .cdp import (
     fetch_character_items_via_cdp,
     fetch_stash_via_cdp,
     inspect_poe_tabs_via_cdp,
+    sync_all_via_cdp,
 )
 from .client_log import parse_client_log
 from .config import discover_build_planner_dir, discover_client_log, load_config
@@ -135,6 +136,36 @@ def _cmd_cdp_stash(args: argparse.Namespace) -> int:
             tab_index=args.tab_index,
         )
     )
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def _cmd_cdp_sync(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    account = args.account or cfg.default_account
+    league = args.league or cfg.default_league
+    res = asyncio.run(
+        sync_all_via_cdp(
+            character_name=args.character,
+            account_name=account,
+            league=league,
+            realm=args.realm,
+            tab_index=args.tab_index,
+            open_timeout=args.timeout,
+        )
+    )
+    char_items = res.get("character_items") or {}
+    equipment = char_items.get("equipment") or {}
+    if equipment and args.character:
+        meta = char_items.get("character") or {}
+        LocalStateStore(cfg).save_character_snapshot(
+            args.character,
+            equipment,
+            level=meta.get("level"),
+            ascendancy=str(meta.get("class") or ""),
+            league=str(meta.get("league") or league),
+        )
+        res["gear_summary"] = summarize_character_gear(equipment, res_penalty=args.res_penalty)
     print(json.dumps(res, indent=2))
     return 0
 
@@ -275,6 +306,15 @@ def main() -> None:
     p_cdp_stash.add_argument("--realm", default="poe2")
     p_cdp_stash.add_argument("--tab-index", type=int, default=0)
     p_cdp_stash.set_defaults(func=_cmd_cdp_stash)
+    p_cdp_sync = cdp_sub.add_parser("sync", help="Run single-connection full CDP sync (tabs, chars, gear, stash)")
+    p_cdp_sync.add_argument("--character", default="", help="Character name to fetch items for")
+    p_cdp_sync.add_argument("--account", default="", help="Account#Tag override")
+    p_cdp_sync.add_argument("--league", default="", help="League name")
+    p_cdp_sync.add_argument("--realm", default="poe2")
+    p_cdp_sync.add_argument("--tab-index", type=int, default=0)
+    p_cdp_sync.add_argument("--res-penalty", type=int, default=0)
+    p_cdp_sync.add_argument("--timeout", type=float, default=90.0)
+    p_cdp_sync.set_defaults(func=_cmd_cdp_sync)
 
     p_watch = sub.add_parser("watch-clipboard", help="Auto-capture PoE2 Ctrl+C items from clipboard")
     p_watch.add_argument("--character", required=True, help="Character name to update")

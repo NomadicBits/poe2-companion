@@ -31,6 +31,9 @@ def test_strict_poe_url_filter():
 
 
 def test_devtools_active_port_discovery(tmp_path, monkeypatch):
+    # Isolate HOME so live host browser DevToolsActivePort files don't interfere
+    monkeypatch.setenv("HOME", str(tmp_path))
+
     # Find an unused closed port -> stale file must be ignored cleanly
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))

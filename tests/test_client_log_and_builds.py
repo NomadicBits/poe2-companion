@@ -93,3 +93,44 @@ def test_decode_pob2_share_code():
     assert decoded["build"]["ascendancy"] == "Master at Arms"
     assert decoded["skills"][0]["gems"][0]["name"] == "Eviscerate"
     assert decoded["equipped_slots"]["Helmet"]["stat_contributions"]["life"] == 93.0
+
+
+def test_parse_maxroll_root_build_file(tmp_path):
+    build_file = tmp_path / "MaxrollDemo.build"
+    build_file.write_text(
+        json.dumps(
+            {
+                "name": "Demo Maxroll Build",
+                "author": "PlannerAuthor",
+                "link": "https://maxroll.gg/poe2/planner/example",
+                "description": "<s>{- Fast clear}",
+                "ascendancy": "Duelist1",
+                "passives": [{"id": "n1", "weapon_set": 1}, {"id": "n2", "weapon_set": 2}],
+                "skills": [
+                    {
+                        "id": "Metadata/Items/Gem/SkillGemEviscerate",
+                        "level_interval": [0, 100],
+                        "support_skills": [{"id": "Metadata/Items/Gems/SupportGemMomentum"}],
+                    }
+                ],
+                "inventory_slots": [
+                    {
+                        "inventory_id": "Weapon2",
+                        "unique_name": "Greentusk",
+                        "level_interval": [0, 100],
+                        "additional_text": "<rgb(175, 96, 37)>{<b>{<m>{Greentusk}}}\r\n\r\n<b>{Priority}",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    parsed = parse_build_file(build_file)
+    assert parsed["title"] == "Demo Maxroll Build"
+    assert parsed["source"] == "https://maxroll.gg/poe2/planner/example"
+    assert len(parsed["loadouts"]) == 1
+    ld = parsed["loadouts"][0]
+    assert ld["passive_count"] == 2
+    assert ld["skills"][0]["supports"] == ["Metadata/Items/Gems/SupportGemMomentum"]
+    assert ld["items"][0]["name"] == "Greentusk"
+    assert ld["items"][0]["rarity"] == "Unique"
