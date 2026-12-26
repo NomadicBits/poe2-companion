@@ -83,11 +83,23 @@ def test_normalize_character_window_items():
         "explicitMods": ["+75 to maximum Life", "+22% to Fire and Chaos Resistances"],
     }
 
+    raw_flask_charm = {
+        "id": "c1",
+        "inventoryId": "Flask",
+        "x": 2,
+        "frameType": 1,
+        "name": "",
+        "typeLine": "Thawing Charm",
+    }
+
     slot1, sword = normalize_character_window_item(raw_sword)
     slot2, ring = normalize_character_window_item(raw_ring)
+    slot3, charm = normalize_character_window_item(raw_flask_charm)
     assert slot1 == "Weapon1"
     assert sword["pdps"] == 276.6
     assert slot2 == "Ring1"
+    assert slot3 == "Charm1"
+    assert charm["inferred_slot"] == "Charm1"
     assert ring["stat_contributions"]["life"] == 75.0
     assert ring["stat_contributions"]["fire_res"] == 32.0
 
@@ -112,6 +124,12 @@ async def test_mock_cdp_targets_challenge_and_character_fetch():
                     "targetInfos": [
                         {"targetId": "t-google", "type": "page", "url": "https://google.com", "title": "Google"},
                         {
+                            "targetId": "t-poe2",
+                            "type": "page",
+                            "url": "https://pathofexile2.com/my-account/characters",
+                            "title": "Characters - PoE2",
+                        },
+                        {
                             "targetId": "t-poe",
                             "type": "page",
                             "url": "https://www.pathofexile.com/my-account",
@@ -126,15 +144,59 @@ async def test_mock_cdp_targets_challenge_and_character_fetch():
                 if "hasTurnstileIframe" in expr:
                     val = {
                         "title": "Just a moment..." if challenge_mode["active"] else "Path of Exile",
-                        "href": "https://www.pathofexile.com/my-account",
+                        "href": "https://pathofexile2.com/my-account/characters",
                         "hasChallengeEl": challenge_mode["active"],
                         "hasTurnstileIframe": False,
                     }
                     result = {"result": {"type": "object", "value": val}}
+                elif "location.origin" in expr and "document.readyState" in expr:
+                    result = {
+                        "result": {
+                            "type": "object",
+                            "value": {
+                                "href": "https://pathofexile2.com/my-account/characters",
+                                "origin": "https://pathofexile2.com",
+                                "ready": "complete",
+                            },
+                        }
+                    }
+                elif "pinia._s.get('common.characters')" in expr and "loadCharacter" not in expr:
+                    result = {"result": {"type": "boolean", "value": True}}
+                elif "loadCharacter('zQ1U'" in expr:
+                    detail = {
+                        "id": "e4be41a2",
+                        "name": "ExileHero",
+                        "level": 50,
+                        "class": "Master at Arms",
+                        "league": "Standard",
+                        "equipment": [
+                            {
+                                "id": "i1",
+                                "inventoryId": "BodyArmour",
+                                "frameType": 2,
+                                "name": "Victory Cloak",
+                                "typeLine": "Juggernaut Plate",
+                                "explicitMods": ["+108 to maximum Life", "+30% to Fire Resistance"],
+                            }
+                        ],
+                        "inventory": [
+                            {
+                                "id": "i2",
+                                "inventoryId": "MainInventory",
+                                "frameType": 5,
+                                "name": "",
+                                "typeLine": "Exalted Orb",
+                            }
+                        ],
+                        "skills": [],
+                        "jewels": [],
+                        "passives": {},
+                    }
+                    result = {"result": {"type": "object", "value": detail}}
                 else:
-                    # Simulate same-origin /character-window/get-items response
+                    # Simulate same-origin /character-window/get-items response (realm=pc)
                     payload = {
-                        "character": {"name": "ExileHero", "level": 49, "class": "Master at Arms", "league": "Standard"},
+                        "character": {"name": "ExileHero", "level": 49, "class": "Warden", "league": "Standard"},
                         "items": [
                             {
                                 "id": "i1",
@@ -171,16 +233,25 @@ async def test_mock_cdp_targets_challenge_and_character_fetch():
         # 1. Verify non-PoE tabs are filtered out
         async with CDPClient(ws_url) as client:
             targets = await client.list_poe_targets()
-            assert [t["url"] for t in targets] == ["https://www.pathofexile.com/my-account"]
+            assert [t["url"] for t in targets] == [
+                "https://pathofexile2.com/my-account/characters",
+                "https://www.pathofexile.com/my-account",
+            ]
 
         # 2. Verify Turnstile detection stops cleanly
         challenge_mode["active"] = True
         with pytest.raises(CDPChallengeError):
             await fetch_character_items_via_cdp("ExileHero", ws_url=ws_url)
 
-        # 3. Verify clean character gear fetch + normalization
+        # 3. Verify PoE2 Pinia character fetch + normalization
         challenge_mode["active"] = False
-        res = await fetch_character_items_via_cdp("ExileHero", account_name="exile#1234", ws_url=ws_url)
-        assert res["source"] == "cdp"
-        assert res["inventory_count"] == 1
-        assert res["equipment"]["BodyArmour"]["stat_contributions"]["life"] == 108.0
+        res_poe2 = await fetch_character_items_via_cdp("ExileHero", account_name="exile#1234", realm="poe2", ws_url=ws_url)
+        assert res_poe2["source"] == "cdp_poe2_spa"
+        assert res_poe2["inventory_count"] == 1
+        assert res_poe2["equipment"]["BodyArmour"]["stat_contributions"]["life"] == 108.0
+
+        # 4. Verify PoE1 realm=pc legacy character-window fetch
+        res_pc = await fetch_character_items_via_cdp("ExileHero", account_name="exile#1234", realm="pc", ws_url=ws_url)
+        assert res_pc["source"] == "cdp"
+        assert res_pc["inventory_count"] == 1
+        assert res_pc["equipment"]["BodyArmour"]["stat_contributions"]["life"] == 108.0

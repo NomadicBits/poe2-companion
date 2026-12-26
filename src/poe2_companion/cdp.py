@@ -63,6 +63,8 @@ _INVENTORY_SLOT_MAP: dict[str, str] = {
     "amulet": "Amulet",
     "ring": "Ring1",
     "ring2": "Ring2",
+    "ring3": "Ring3",
+    "trinket": "Trinket",
     "flask": "Flask1",
     "charm": "Charm1",
 }
@@ -263,10 +265,18 @@ def normalize_character_window_item(raw_item: dict[str, Any]) -> tuple[str, dict
 
     inv_id = str(raw_item.get("inventoryId", "")).strip()
     base_type = str(raw_item.get("typeLine") or raw_item.get("baseType") or "").strip()
-    slot = _INVENTORY_SLOT_MAP.get(inv_id.lower())
-    if not slot:
-        inferred = infer_slot(base_type)
-        slot = inferred if inferred != "Inventory" else (inv_id or "Inventory")
+    inv_low = inv_id.lower()
+    if inv_low == "flask":
+        x_coord = raw_item.get("x")
+        slot = {0: "Flask1", 1: "Flask2", 2: "Charm1", 3: "Charm2", 4: "Charm3"}.get(
+            int(x_coord) if x_coord is not None else 0,
+            "Flask1",
+        )
+    else:
+        slot = _INVENTORY_SLOT_MAP.get(inv_low)
+        if not slot:
+            inferred = infer_slot(base_type)
+            slot = inferred if inferred != "Inventory" else (inv_id or "Inventory")
 
     rarity = str(raw_item.get("rarity") or _FRAME_RARITY.get(int(raw_item.get("frameType", 0)), "Normal"))
     normalized: dict[str, Any] = {
@@ -472,6 +482,33 @@ class CDPClient:
         return (res.get("result") or {}).get("value")
 
 
+async def _wait_for_tab_ready(client: CDPClient, session_id: str, timeout: float = 12.0) -> None:
+    """Wait until a newly opened/navigated tab has a valid origin and complete DOM."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        res = await client.call(
+            "Runtime.evaluate",
+            {
+                "expression": (
+                    "({href: location.href || '', origin: location.origin || '', "
+                    "ready: document.readyState || ''})"
+                ),
+                "returnByValue": True,
+            },
+            session_id=session_id,
+        )
+        val = ((res.get("result") or {}).get("value")) or {}
+        if (
+            val.get("href")
+            and val.get("href") != "about:blank"
+            and val.get("origin")
+            and val.get("origin") != "null"
+            and val.get("ready") == "complete"
+        ):
+            return
+        await asyncio.sleep(0.4)
+
+
 async def _fetch_same_origin(
     client: CDPClient,
     session_id: str,
@@ -481,10 +518,14 @@ async def _fetch_same_origin(
     form_data: Optional[dict[str, str]] = None,
 ) -> dict[str, Any]:
     """Execute a read-only same-origin fetch inside the attached PoE Chrome tab."""
+    await _wait_for_tab_ready(client, session_id, timeout=8.0)
+    url_js = json.dumps(url)
     if form_data is not None and method.upper() == "POST":
         body_js = json.dumps(urllib.parse.urlencode(form_data))
         js = f"""(async () => {{
-            const r = await fetch({json.dumps(url)}, {{
+            const rawUrl = {url_js};
+            const fullUrl = rawUrl.startsWith("/") ? (location.origin + rawUrl) : rawUrl;
+            const r = await fetch(fullUrl, {{
                 method: "POST",
                 credentials: "same-origin",
                 headers: {{"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"}},
@@ -495,7 +536,9 @@ async def _fetch_same_origin(
         }})()"""
     else:
         js = f"""(async () => {{
-            const r = await fetch({json.dumps(url)}, {{credentials: "same-origin"}});
+            const rawUrl = {url_js};
+            const fullUrl = rawUrl.startsWith("/") ? (location.origin + rawUrl) : rawUrl;
+            const r = await fetch(fullUrl, {{credentials: "same-origin"}});
             const txt = await r.text();
             return {{status: r.status, contentType: r.headers.get("content-type") || "", text: txt}};
         }})()"""
@@ -630,16 +673,178 @@ async def _ensure_www_session(
     return await client.attach_poe_tab(prefer_substr="://www.pathofexile.com/", create_if_missing=True)
 
 
+async def _attach_poe2_characters_tab(client: CDPClient) -> tuple[str, dict[str, Any]]:
+    """Attach to a pathofexile2.com tab with the Vue/Pinia `common.characters` store ready."""
+    targets = await client.list_poe_targets()
+    poe2_targets = [t for t in targets if "pathofexile2.com" in t.get("url", "").lower()]
+    if poe2_targets:
+        chosen = max(
+            poe2_targets,
+            key=lambda t: (
+                1 if "/my-account/characters" in t.get("url", "").lower() else 0,
+                1 if "/my-account" in t.get("url", "").lower() else 0,
+            ),
+        )
+        res = await client.call("Target.attachToTarget", {"targetId": chosen["targetId"], "flatten": True})
+        session_id = res.get("sessionId")
+        if not session_id:
+            raise CDPError(f"Target.attachToTarget returned no sessionId for {chosen['url']}")
+    else:
+        created = await client.call(
+            "Target.createTarget",
+            {"url": "https://pathofexile2.com/my-account/characters"},
+        )
+        tid = created.get("targetId")
+        if not tid:
+            raise CDPError("Failed to create https://pathofexile2.com/my-account/characters tab.")
+        chosen = {"targetId": tid, "url": "https://pathofexile2.com/my-account/characters", "title": ""}
+        res = await client.call("Target.attachToTarget", {"targetId": tid, "flatten": True})
+        session_id = res.get("sessionId")
+        if not session_id:
+            raise CDPError("Target.attachToTarget returned no sessionId for newly created PoE2 tab.")
+
+    await _wait_for_tab_ready(client, session_id, timeout=12.0)
+    await client.check_not_challenged(session_id)
+
+    has_store = await client.eval_json(
+        session_id,
+        """(() => {
+            const root = [...document.querySelectorAll('*')].find(el => el.__vue_app__);
+            const pinia = root && root.__vue_app__?.config?.globalProperties?.$pinia;
+            return !!(pinia && pinia._s && pinia._s.get('common.characters'));
+        })()""",
+    )
+    if not has_store:
+        if "/my-account/characters" not in chosen.get("url", "").lower():
+            await client.call(
+                "Page.navigate",
+                {"url": "https://pathofexile2.com/my-account/characters"},
+                session_id=session_id,
+            )
+            chosen["url"] = "https://pathofexile2.com/my-account/characters"
+            await _wait_for_tab_ready(client, session_id, timeout=12.0)
+        deadline = asyncio.get_running_loop().time() + 8.0
+        while asyncio.get_running_loop().time() < deadline:
+            await client.check_not_challenged(session_id)
+            ready = await client.eval_json(
+                session_id,
+                """(() => {
+                    const root = [...document.querySelectorAll('*')].find(el => el.__vue_app__);
+                    const pinia = root && root.__vue_app__?.config?.globalProperties?.$pinia;
+                    return !!(pinia && pinia._s && pinia._s.get('common.characters'));
+                })()""",
+            )
+            if ready:
+                break
+            await asyncio.sleep(0.4)
+    return session_id, chosen
+
+
+async def _fetch_poe2_spa_characters(client: CDPClient) -> dict[str, Any]:
+    """Read/load PoE2 characters via pathofexile2.com's Pinia `common.characters` store."""
+    session_id, chosen = await _attach_poe2_characters_tab(client)
+    chars = await client.eval_json(
+        session_id,
+        """(async () => {
+            const root = [...document.querySelectorAll('*')].find(el => el.__vue_app__);
+            const pinia = root && root.__vue_app__?.config?.globalProperties?.$pinia;
+            const store = pinia && pinia._s && pinia._s.get('common.characters');
+            if (!store) return null;
+            if (!Array.isArray(store.currentCharacters) || store.currentCharacters.length === 0) {
+                await store.loadCurrentCharacters('7ijg');
+            }
+            return JSON.parse(JSON.stringify(store.currentCharacters || []));
+        })()""",
+    )
+    if chars is None:
+        raise CDPError(f"Pinia 'common.characters' store not available on {chosen['url']}")
+    return {
+        "source": "cdp_poe2_spa",
+        "tab_url": chosen["url"],
+        "endpoint_used": "pinia:common.characters/loadCurrentCharacters",
+        "characters": chars,
+    }
+
+
+async def _fetch_poe2_spa_character_detail(client: CDPClient, character_name: str) -> dict[str, Any]:
+    """Load full PoE2 character payload (equipment, inventory, skills, jewels, passives) via Pinia store."""
+    session_id, chosen = await _attach_poe2_characters_tab(client)
+    detail = await client.eval_json(
+        session_id,
+        f"""(async () => {{
+            const root = [...document.querySelectorAll('*')].find(el => el.__vue_app__);
+            const pinia = root && root.__vue_app__?.config?.globalProperties?.$pinia;
+            const store = pinia && pinia._s && pinia._s.get('common.characters');
+            if (!store) return {{error: "Pinia store 'common.characters' unavailable"}};
+            if (!Array.isArray(store.currentCharacters) || store.currentCharacters.length === 0) {{
+                await store.loadCurrentCharacters('7ijg');
+            }}
+            const targetName = {json.dumps(character_name)}.toLowerCase();
+            const match = (store.currentCharacters || []).find(
+                c => (c.name || '').toLowerCase() === targetName
+            );
+            if (!match) {{
+                return {{
+                    error: "Character not found in PoE2 character list",
+                    available: (store.currentCharacters || []).map(c => c.name)
+                }};
+            }}
+            const full = await store.loadCharacter('zQ1U', match.id);
+            return JSON.parse(JSON.stringify(full));
+        }})()""",
+    )
+    if not isinstance(detail, dict):
+        raise CDPError("Unexpected non-dict payload from PoE2 Pinia store.")
+    if "error" in detail:
+        avail = detail.get("available")
+        suffix = f" (available: {avail})" if avail else ""
+        raise CDPError(f"{detail['error']}{suffix}")
+
+    equipment, extra_inv = _assign_normalized_items(detail.get("equipment") or [])
+    bag_items = [normalize_character_window_item(it)[1] for it in (detail.get("inventory") or [])]
+    bag_items.extend(extra_inv)
+
+    return {
+        "source": "cdp_poe2_spa",
+        "tab_url": chosen["url"],
+        "endpoint_used": f"pinia:common.characters/loadCharacter({detail.get('id', '')})",
+        "character": {
+            "id": detail.get("id"),
+            "name": detail.get("name") or character_name,
+            "level": detail.get("level"),
+            "class": detail.get("class"),
+            "league": detail.get("league"),
+            "realm": detail.get("realm") or "poe2",
+        },
+        "equipment": equipment,
+        "inventory_items": bag_items,
+        "inventory_count": len(bag_items),
+        "skills": detail.get("skills") or [],
+        "jewels": detail.get("jewels") or [],
+        "passives": detail.get("passives") or {},
+    }
+
+
 async def _fetch_characters_on_client(
     client: CDPClient,
     *,
     account_name: str = "",
     realm: str = "poe2",
 ) -> dict[str, Any]:
+    spa_error: Optional[str] = None
+    if realm == "poe2":
+        try:
+            spa_res = await _fetch_poe2_spa_characters(client)
+            if spa_res.get("characters"):
+                return spa_res
+        except Exception as exc:
+            spa_error = str(exc)
+
     session_id, chosen = await client.attach_poe_tab(
         prefer_substr="://www.pathofexile.com/",
         create_if_missing=True,
     )
+    await _wait_for_tab_ready(client, session_id, timeout=12.0)
     attempts: list[dict[str, Any]] = []
 
     async def _try_origin(sess: str, tab: dict[str, Any]) -> Optional[dict[str, Any]]:
@@ -693,18 +898,22 @@ async def _fetch_characters_on_client(
             www_res = await client.call("Target.attachToTarget", {"targetId": tid, "flatten": True})
             www_sess = www_res.get("sessionId")
             if www_sess:
+                await _wait_for_tab_ready(client, www_sess, timeout=12.0)
                 found = await _try_origin(
                     www_sess,
                     {"targetId": tid, "url": "https://www.pathofexile.com/my-account"},
                 )
     if found is not None:
         return found
-    return {
+    out: dict[str, Any] = {
         "source": "cdp",
         "tab_url": chosen["url"],
         "characters": [],
         "attempts": attempts,
     }
+    if spa_error:
+        out["poe2_spa_error"] = spa_error
+    return out
 
 
 async def fetch_characters_via_cdp(
@@ -751,10 +960,14 @@ async def _fetch_character_items_on_client(
     account_name: str = "",
     realm: str = "poe2",
 ) -> dict[str, Any]:
+    if realm == "poe2":
+        return await _fetch_poe2_spa_character_detail(client, character_name)
+
     session_id, chosen = await client.attach_poe_tab(
         prefer_substr="://www.pathofexile.com/",
         create_if_missing=True,
     )
+    await _wait_for_tab_ready(client, session_id, timeout=12.0)
     attempts: list[dict[str, Any]] = []
     form_base = {"character": character_name, "realm": realm}
     candidates: list[tuple[str, str, Optional[dict[str, str]]]] = [
@@ -815,10 +1028,24 @@ async def _fetch_stash_on_client(
     realm: str = "poe2",
     tab_index: int = 0,
 ) -> dict[str, Any]:
+    if realm == "poe2":
+        return {
+            "source": "cdp",
+            "poe2_web_stash_supported": False,
+            "tabs": [],
+            "items": [],
+            "note": (
+                "GGG has not added a PoE2 web stash viewer to pathofexile2.com yet; "
+                "use Trade2 public/Merchant tab scanning (poe2-app stash scan / get_stash) "
+                "or Ctrl+C clipboard capture."
+            ),
+        }
+
     session_id, chosen = await client.attach_poe_tab(
         prefer_substr="://www.pathofexile.com/",
         create_if_missing=True,
     )
+    await _wait_for_tab_ready(client, session_id, timeout=12.0)
     attempts: list[dict[str, Any]] = []
     params_with_acct: dict[str, Any] = {
         "realm": realm,
