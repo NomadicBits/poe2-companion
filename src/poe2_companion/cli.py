@@ -18,6 +18,7 @@ from .cdp import (
     inspect_poe_tabs_via_cdp,
     sync_all_via_cdp,
 )
+from .cdp_bridge import run_cdp_bridge
 from .client_log import parse_client_log
 from .config import discover_build_planner_dir, discover_client_log, load_config
 from .ggg_api import GGGClient
@@ -68,6 +69,17 @@ def _cmd_auth_login(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_cdp_bridge(args: argparse.Namespace) -> int:
+    asyncio.run(
+        run_cdp_bridge(
+            port=args.port,
+            open_timeout=args.timeout,
+            upstream_ws_url=args.upstream_ws,
+        )
+    )
+    return 0
+
+
 def _cmd_auth_status(_args: argparse.Namespace) -> int:
     cfg = load_config()
     tokens = GGGClient(cfg).token_store.load()
@@ -97,6 +109,17 @@ def _cmd_cdp_status(_args: argparse.Namespace) -> int:
 def _cmd_cdp_tabs(_args: argparse.Namespace) -> int:
     res = asyncio.run(inspect_poe_tabs_via_cdp())
     print(json.dumps(res, indent=2))
+    return 0
+
+
+def _cmd_cdp_bridge(args: argparse.Namespace) -> int:
+    asyncio.run(
+        run_cdp_bridge(
+            port=args.port,
+            open_timeout=args.timeout,
+            upstream_ws_url=args.upstream_ws,
+        )
+    )
     return 0
 
 
@@ -140,6 +163,17 @@ def _cmd_cdp_stash(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_cdp_bridge(args: argparse.Namespace) -> int:
+    asyncio.run(
+        run_cdp_bridge(
+            port=args.port,
+            open_timeout=args.timeout,
+            upstream_ws_url=args.upstream_ws,
+        )
+    )
+    return 0
+
+
 def _cmd_cdp_sync(args: argparse.Namespace) -> int:
     cfg = load_config()
     account = args.account or cfg.default_account
@@ -167,6 +201,17 @@ def _cmd_cdp_sync(args: argparse.Namespace) -> int:
         )
         res["gear_summary"] = summarize_character_gear(equipment, res_penalty=args.res_penalty)
     print(json.dumps(res, indent=2))
+    return 0
+
+
+def _cmd_cdp_bridge(args: argparse.Namespace) -> int:
+    asyncio.run(
+        run_cdp_bridge(
+            port=args.port,
+            open_timeout=args.timeout,
+            upstream_ws_url=args.upstream_ws,
+        )
+    )
     return 0
 
 
@@ -248,6 +293,17 @@ def _cmd_stash_scan(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_cdp_bridge(args: argparse.Namespace) -> int:
+    asyncio.run(
+        run_cdp_bridge(
+            port=args.port,
+            open_timeout=args.timeout,
+            upstream_ws_url=args.upstream_ws,
+        )
+    )
+    return 0
+
+
 def _cmd_log(args: argparse.Namespace) -> int:
     cfg = load_config()
     log_path = discover_client_log(cfg.client_log_override)
@@ -315,6 +371,11 @@ def main() -> None:
     p_cdp_sync.add_argument("--res-penalty", type=int, default=0)
     p_cdp_sync.add_argument("--timeout", type=float, default=90.0)
     p_cdp_sync.set_defaults(func=_cmd_cdp_sync)
+    p_cdp_bridge = cdp_sub.add_parser("bridge", help="Run persistent local CDP multiplexer bridge (1-time Chrome Allow)")
+    p_cdp_bridge.add_argument("--port", type=int, default=9223)
+    p_cdp_bridge.add_argument("--timeout", type=float, default=300.0)
+    p_cdp_bridge.add_argument("--upstream-ws", default="")
+    p_cdp_bridge.set_defaults(func=_cmd_cdp_bridge)
 
     p_watch = sub.add_parser("watch-clipboard", help="Auto-capture PoE2 Ctrl+C items from clipboard")
     p_watch.add_argument("--character", required=True, help="Character name to update")

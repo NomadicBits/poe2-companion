@@ -125,11 +125,8 @@ def _candidate_port_files() -> list[Path]:
     return files
 
 
-def discover_cdp_endpoint(override_ws: str = "", override_http: str = "") -> dict[str, Any]:
-    """Discover an active Chrome Remote Debugging WebSocket URL if enabled."""
-    if os.environ.get("POE2_CDP_DISABLE", "").strip().lower() in ("1", "true", "yes"):
-        return {"available": False, "disabled": True}
-
+def discover_chrome_direct_endpoint(override_ws: str = "", override_http: str = "") -> dict[str, Any]:
+    """Discover Chrome's direct DevTools WebSocket URL via DevToolsActivePort or :9222."""
     ws_override = override_ws.strip() or os.environ.get("POE2_CDP_WS_URL", "").strip()
     if ws_override:
         return {"available": True, "mode": "ws_override", "ws_url": ws_override}
@@ -184,6 +181,34 @@ def discover_cdp_endpoint(override_ws: str = "", override_http: str = "") -> dic
             "'Allow remote debugging for this browser instance'."
         ),
     }
+
+
+def discover_cdp_endpoint(override_ws: str = "", override_http: str = "") -> dict[str, Any]:
+    """Discover an active Chrome CDP endpoint, preferring the persistent local bridge if connected."""
+    if os.environ.get("POE2_CDP_DISABLE", "").strip().lower() in ("1", "true", "yes"):
+        return {"available": False, "disabled": True}
+
+    ws_override = override_ws.strip() or os.environ.get("POE2_CDP_WS_URL", "").strip()
+    if ws_override:
+        return {"available": True, "mode": "ws_override", "ws_url": ws_override}
+
+    bridge_port = int(os.environ.get("POE2_CDP_BRIDGE_PORT", "9223"))
+    try:
+        resp = httpx.get(f"http://127.0.0.1:{bridge_port}/health", timeout=0.3)
+        if resp.status_code == 200:
+            data = resp.json()
+            if data.get("ok") and data.get("upstream_connected") and data.get("ws_url"):
+                return {
+                    "available": True,
+                    "mode": "cdp_bridge",
+                    "ws_url": data["ws_url"],
+                    "bridge_port": bridge_port,
+                    "bridge_connected": True,
+                }
+    except Exception:
+        pass
+
+    return discover_chrome_direct_endpoint(override_ws=override_ws, override_http=override_http)
 
 
 def _strip_markup(text: str) -> str:
