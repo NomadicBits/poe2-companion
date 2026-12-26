@@ -38,7 +38,7 @@ def _extract_item_metrics(item: dict[str, Any]) -> dict[str, Any]:
     ele_avg = 0.0
     aps = 0.0
     for prop in item.get("properties", []):
-        name = re.sub(r"\[([^\]|]+)(?:\|[^\]]+)?\]", r"\1", prop.get("name", ""))
+        name = re.sub(r"\[(?:[^\]|]+\|)?([^\]]+)\]", r"\1", prop.get("name", ""))
         vals = prop.get("values") or []
         if not vals:
             continue
@@ -64,7 +64,7 @@ def _extract_item_metrics(item: dict[str, Any]) -> dict[str, Any]:
     mods: list[str] = []
     for mod in item.get("explicitMods", []) or []:
         if isinstance(mod, dict):
-            desc = re.sub(r"\[([^\]|]+)(?:\|[^\]]+)?\]", r"\1", mod.get("description", ""))
+            desc = re.sub(r"\[(?:[^\]|]+\|)?([^\]]+)\]", r"\1", mod.get("description", ""))
             if desc:
                 mods.append(desc)
         elif isinstance(mod, str):
@@ -73,7 +73,7 @@ def _extract_item_metrics(item: dict[str, Any]) -> dict[str, Any]:
     implicits: list[str] = []
     for mod in item.get("implicitMods", []) or []:
         if isinstance(mod, dict):
-            desc = re.sub(r"\[([^\]|]+)(?:\|[^\]]+)?\]", r"\1", mod.get("description", ""))
+            desc = re.sub(r"\[(?:[^\]|]+\|)?([^\]]+)\]", r"\1", mod.get("description", ""))
             if desc:
                 implicits.append(desc)
         elif isinstance(mod, str):
@@ -81,7 +81,7 @@ def _extract_item_metrics(item: dict[str, Any]) -> dict[str, Any]:
 
     reqs: dict[str, Any] = {}
     for req in item.get("requirements", []) or []:
-        rname = re.sub(r"\[([^\]|]+)(?:\|[^\]]+)?\]", r"\1", req.get("name", ""))
+        rname = re.sub(r"\[(?:[^\]|]+\|)?([^\]]+)\]", r"\1", req.get("name", ""))
         rvals = req.get("values") or []
         if rname and rvals:
             reqs[rname.lower()] = rvals[0][0]

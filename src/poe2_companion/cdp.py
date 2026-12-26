@@ -212,7 +212,7 @@ def discover_cdp_endpoint(override_ws: str = "", override_http: str = "") -> dic
 
 
 def _strip_markup(text: str) -> str:
-    return re.sub(r"\[([^\]|]+)(?:\|[^\]]+)?\]", r"\1", text).strip()
+    return re.sub(r"\[(?:[^\]|]+\|)?([^\]]+)\]", r"\1", text).strip()
 
 
 def _extract_mod_strings(raw_mods: Any) -> list[str]:
